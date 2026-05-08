@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
@@ -17,8 +18,11 @@ from rag_reliability_workbench.models import (
     Document,
     Question,
     RetrievalRun,
+    RetrievalRunRequest,
     RetrievedChunk,
     RunDetail,
+    RunStatus,
+    utcnow,
 )
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -99,6 +103,94 @@ class ReliabilityRepository:
             ],
         )
 
+    def evaluate(self, payload: RetrievalRunRequest) -> RunDetail:
+        self.ensure_seeded()
+        chunks = self._load_all("chunks", Chunk)
+        questions = self._load_all("questions", Question)
+        run_id = payload.id or f"run_local_eval_{utcnow().strftime('%Y%m%d%H%M%S')}"
+
+        retrieved_rows: list[RetrievedChunk] = []
+        answer_rows: list[AnswerCheck] = []
+        total_latency = 0
+        regression_count = 0
+
+        for question in questions:
+            ranked = self._rank_chunks(question, chunks)[: payload.top_k]
+            expected = set(question.expected_chunk_ids)
+            matched_expected = bool(ranked and ranked[0][0].id in expected)
+            citation_hits = sum(1 for chunk, _score in ranked if chunk.id in expected)
+            citation_recall = citation_hits / len(expected) if expected else 1.0
+            citation_precision = citation_hits / len(ranked) if ranked else 0.0
+            answer_score = round((citation_recall * 0.7) + (citation_precision * 0.3), 3)
+            supported = matched_expected and citation_recall > 0
+            if not supported:
+                regression_count += 1
+            total_latency += 80 + (len(chunks) * 12) + (payload.top_k * 6)
+
+            for rank, (chunk, score) in enumerate(ranked, start=1):
+                retrieved_rows.append(
+                    RetrievedChunk(
+                        id=f"retrieved_{run_id}_{question.id}_{rank}",
+                        run_id=run_id,
+                        question_id=question.id,
+                        chunk_id=chunk.id,
+                        rank=rank,
+                        score=score,
+                        citation_used=chunk.id in expected,
+                    )
+                )
+
+            answer_rows.append(
+                AnswerCheck(
+                    id=f"answer_{run_id}_{question.id}",
+                    run_id=run_id,
+                    question_id=question.id,
+                    answer=question.expected_answer
+                    if supported
+                    else "The local retriever did not surface the expected supporting chunk.",
+                    supported=supported,
+                    citation_precision=round(citation_precision, 3),
+                    citation_recall=round(citation_recall, 3),
+                    answer_score=answer_score,
+                    failure_reason=""
+                    if supported
+                    else "Top ranked evidence missed the expected citation.",
+                )
+            )
+
+        average_score = (
+            round(sum(row.answer_score for row in answer_rows) / len(answer_rows), 3)
+            if answer_rows
+            else 0.0
+        )
+        run = RetrievalRun(
+            id=run_id,
+            label=payload.label,
+            retriever=payload.retriever,
+            status=RunStatus.REGRESSED if regression_count else RunStatus.COMPLETED,
+            created_at=utcnow(),
+            top_k=payload.top_k,
+            latency_ms=total_latency,
+            score=average_score,
+            regressions=regression_count,
+            notes=payload.notes,
+        )
+
+        with self._connect() as conn:
+            conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+            conn.execute(
+                "DELETE FROM retrieved_chunks WHERE json_extract(payload, '$.run_id') = ?",
+                (run_id,),
+            )
+            conn.execute(
+                "DELETE FROM answer_checks WHERE json_extract(payload, '$.run_id') = ?", (run_id,)
+            )
+            self._insert_many(conn, "runs", [run])
+            self._insert_many(conn, "retrieved_chunks", retrieved_rows)
+            self._insert_many(conn, "answer_checks", answer_rows)
+
+        return RunDetail(run=run, retrieved_chunks=retrieved_rows, answer_checks=answer_rows)
+
     def summary(self) -> DashboardSummary:
         docs = self._load_all("documents", Document)
         chunks = self._load_all("chunks", Chunk)
@@ -124,6 +216,45 @@ class ReliabilityRepository:
             f"INSERT INTO {table} (id, payload) VALUES (?, ?)",
             [(str(row.model_dump()["id"]), row.model_dump_json()) for row in rows],
         )
+
+    def _rank_chunks(self, question: Question, chunks: list[Chunk]) -> list[tuple[Chunk, float]]:
+        question_terms = self._keywords(question.prompt + " " + " ".join(question.tags))
+        ranked: list[tuple[Chunk, float]] = []
+        for chunk in chunks:
+            chunk_terms = self._keywords(chunk.heading + " " + chunk.text)
+            overlap = question_terms & chunk_terms
+            score = round((len(overlap) / max(len(question_terms), 1)) + (0.05 * len(overlap)), 3)
+            ranked.append((chunk, score))
+        return sorted(ranked, key=lambda item: (-item[1], item[0].id))
+
+    def _keywords(self, value: str) -> set[str]:
+        stopwords = {
+            "a",
+            "and",
+            "are",
+            "as",
+            "be",
+            "before",
+            "can",
+            "does",
+            "how",
+            "include",
+            "is",
+            "it",
+            "no",
+            "or",
+            "should",
+            "the",
+            "they",
+            "to",
+            "what",
+            "with",
+        }
+        return {
+            token
+            for token in re.findall(r"[a-z0-9]+", value.lower())
+            if len(token) > 2 and token not in stopwords
+        }
 
     def _load_one(self, table: str, row_id: str, model: type[ModelT]) -> ModelT | None:
         with self._connect() as conn:

@@ -62,6 +62,14 @@ class RetrievalRun(BaseModel):
     notes: str = ""
 
 
+class RetrievalRunRequest(BaseModel):
+    id: str | None = None
+    label: str = "local keyword evaluation"
+    retriever: str = "local_keyword_overlap_v2"
+    top_k: int = Field(default=2, ge=1, le=5)
+    notes: str = "Computed locally from the seeded corpus and reliability questions."
+
+
 class RetrievedChunk(BaseModel):
     id: str
     run_id: str

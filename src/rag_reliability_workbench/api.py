@@ -4,7 +4,12 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from rag_reliability_workbench.models import CorpusDetail, DashboardSummary, RunDetail
+from rag_reliability_workbench.models import (
+    CorpusDetail,
+    DashboardSummary,
+    RetrievalRunRequest,
+    RunDetail,
+)
 from rag_reliability_workbench.repository import ReliabilityRepository
 
 router = APIRouter(prefix="/api")
@@ -41,6 +46,11 @@ def corpus(repository: RepositoryDep) -> CorpusDetail:
 @router.get("/runs")
 def runs(repository: RepositoryDep):
     return repository.list_runs()
+
+
+@router.post("/runs/evaluate", response_model=RunDetail)
+def evaluate_run(payload: RetrievalRunRequest, repository: RepositoryDep) -> RunDetail:
+    return repository.evaluate(payload)
 
 
 @router.get("/runs/{run_id}", response_model=RunDetail)
